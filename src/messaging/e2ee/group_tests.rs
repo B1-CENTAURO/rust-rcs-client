@@ -9910,6 +9910,37 @@ fn the_next_era_of_a_chat_long_unused_is_made_with_the_contact() {
 }
 
 #[test]
+fn the_next_era_of_a_chat_unanswered_as_the_device_stopped_is_kept_and_healed() {
+    let clock = Clock::new();
+    let (_, bobs) = bob_with_key_package();
+    let (device, kds, app) = enrolled_in_time(
+        Some(vec![(BOB_TEL, Fetched::KeyPackages(vec![bobs]))]),
+        Some(&clock),
+    );
+    let (_, server_message) = focus_welcome(
+        &super::kds_tests::bob(),
+        BOBS_CHAT,
+        &uploaded_key_package(&kds, 0),
+        |_| Vec::new(),
+    );
+    device
+        .join_chat(BOB_IMPU, &server_message, Some("token-1"))
+        .unwrap();
+    clock.advance(31 * DAY);
+    let (query, _) = answering(&[(BOB_TEL, mls(&HOME_KDS.to_string()))]);
+    let groups = DeviceGroups::new(&device, query);
+    block_on(groups.prepare_chat_era(String::from(BOB_TEL), String::from(IMPU)))
+        .expect("a new Era");
+    drop(groups);
+    drop(device);
+
+    // as that of a group (RCC.16 sections 8.3.1, 10.1)
+    let device = alice_restarted(&app, &kds, &clock);
+    assert_eq!(epoch(&device, BOBS_CHAT), Ok((0, true)));
+    assert!(device.needs_healing(BOBS_CHAT));
+}
+
+#[test]
 fn the_next_era_of_a_chat_is_not_made_unless_the_contact_takes_one() {
     let clock = Clock::new();
     let (device, kds, _) = enrolled_in_time(None, Some(&clock));
@@ -10541,6 +10572,136 @@ fn a_commit_the_focus_accepted_as_the_device_stopped_leaves_the_group_to_heal() 
     let (outer, mls_message) = from_bob(&bob, &mut bobs_group, BOB_TEL, "bob-2");
     assert!(decrypted(&device, &outer, &mls_message).is_err());
     assert!(device.needs_healing(CONVERSATION));
+}
+
+/// The device making a new Era of its group with Bob, stopping before the
+/// Focus answered the INVITE restarting the group (RCC.16 section 8.3.1):
+/// the CPIM message carrying it, and the device restarted
+fn era_unanswered_as_the_device_stopped(
+    device: Arc<E2eeDevice>,
+    kds: &Arc<Kds>,
+    app: &Arc<App>,
+    bob: &MlsClient,
+    clock: &Clock,
+) -> (Vec<u8>, Arc<E2eeDevice>) {
+    kds.now_knowing(vec![(
+        BOB_TEL,
+        Fetched::KeyPackages(vec![bob.generate_key_package(false).unwrap()]),
+    )]);
+    let cpim = block_on(device.create_next_era(
+        CONVERSATION,
+        IMPU,
+        GROUP_URI,
+        vec![recipient(BOB_TEL)],
+        None,
+    ))
+    .unwrap();
+    drop(device);
+    (cpim, alice_restarted(app, kds, clock))
+}
+
+#[test]
+fn a_new_era_the_focus_took_as_the_device_stopped_is_applied_by_healing() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let clock = Clock::new();
+    let (device, kds, app, bob, _) = alice_and_bob_kept(&clock);
+    let (cpim, device) = era_unanswered_as_the_device_stopped(device, &kds, &app, &bob, &clock);
+    // the Focus took it, Bob joining it
+    let bundle = bundle_of(&cpim);
+    let mut next = joined(&bob, &bundle);
+
+    // kept once restarted, the group to be self-healed, as the Focus
+    // inviting the device in again would not tell whether it took the Era
+    assert_eq!(epoch(&device, CONVERSATION), Ok((0, true)));
+    assert_eq!(era(&device, CONVERSATION), Some(1));
+    assert!(device.needs_healing(CONVERSATION));
+    assert!(device.control_messages().contains(CONVERSATION));
+    assert_eq!(
+        device.encrypt_message(CONVERSATION, &plaintext("message-1", None)),
+        Err(MessageError::Pending)
+    );
+
+    // the Focus giving it back among the Commits it took (section 10.1.2):
+    // applied, the device in the Era Bob is in
+    let latest = next.epoch_identifier();
+    let enhanced = proto::encode(&MlsEnhancedGroupInfo {
+        latest_epoch_identifier: Some(latest.clone()),
+        committed_control_messages: vec![EpochControlMessages {
+            rcs_message_id: control_id(&cpim),
+            server_mls_rcs_message: Some(ServerMlsRcsMessage {
+                payload: Some(server_mls_rcs_message::Payload::ServerCommitBundle(
+                    ServerCommitBundle {
+                        commit_list: bundle.commit_list,
+                        ..ServerCommitBundle::default()
+                    },
+                )),
+            }),
+        }],
+        paginated_epoch_identifier: Some(latest),
+        ..MlsEnhancedGroupInfo::default()
+    });
+    let (query, _) = answering(&[]);
+    let groups = DeviceGroups::new(&device, query);
+    let (pull, _) = focus_answering(vec![Some((200, enhanced))]);
+    assert_eq!(
+        rt.block_on(groups.heal(
+            String::from(CONVERSATION),
+            String::from(IMPU),
+            String::from(GROUP_URI),
+            pull,
+        )),
+        None
+    );
+    assert_eq!(epoch(&device, CONVERSATION), Ok((1, false)));
+    assert!(!device.control_messages().contains(CONVERSATION));
+    let sent = device
+        .encrypt_message(CONVERSATION, &plaintext("message-2", None))
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&received_by_bob(&bob, &mut next, &sent)).ends_with("hello Bob")
+    );
+}
+
+#[test]
+fn a_new_era_the_focus_did_not_take_as_the_device_stopped_has_the_group_rejoined() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let clock = Clock::new();
+    let (device, kds, app, bob, mut bobs_group) = alice_and_bob_kept(&clock);
+    let (_, device) = era_unanswered_as_the_device_stopped(device, &kds, &app, &bob, &clock);
+    assert_eq!(epoch(&device, CONVERSATION), Ok((0, true)));
+    assert!(device.needs_healing(CONVERSATION));
+
+    // the Focus never had it, the group in the Era before, where Bob moved
+    // on: rejoined with an External Commit from its GroupInfo (section
+    // 10.1.1)
+    let (_, group_info) = missed_by_the_device(&bob, &mut bobs_group);
+    let enhanced = proto::encode(&MlsEnhancedGroupInfo {
+        latest_epoch_identifier: Some(bobs_group.epoch_identifier()),
+        mls_group_info: Some(group_info),
+        ..MlsEnhancedGroupInfo::default()
+    });
+    let (query, _) = answering(&[]);
+    let groups = DeviceGroups::new(&device, query);
+    let (pull, _) = focus_answering(vec![Some((200, enhanced))]);
+    let cpim = rt
+        .block_on(groups.heal(
+            String::from(CONVERSATION),
+            String::from(IMPU),
+            String::from(GROUP_URI),
+            pull,
+        ))
+        .expect("an External Commit");
+    assert_eq!(era(&device, CONVERSATION), Some(0));
+    bobs_group
+        .process_server_message(&bob, &forwarded_commit(&cpim))
+        .unwrap();
+    let sent = device
+        .encrypt_message(CONVERSATION, &plaintext("message-3", None))
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&received_by_bob(&bob, &mut bobs_group, &sent))
+            .ends_with("hello Bob")
+    );
 }
 
 #[test]

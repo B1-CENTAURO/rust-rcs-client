@@ -5775,6 +5775,79 @@ fn the_senders_of_messages_not_decrypted_are_told_so_in_the_session() {
 }
 
 #[test]
+fn a_group_out_of_step_is_healed_as_its_session_starts() {
+    // as one whose new Era the device made before it stopped is, without
+    // waiting for a message of another member to show it (RCC.16 section
+    // 10.1): as the focus invites the client in
+    let (client, mut peer) = start(true);
+    let rt = Arc::clone(&client.rt);
+    let encryption = Arc::new(ScriptedEncryption {
+        cpim: Some(MLS_GROUP_CPIM.to_vec()),
+        joining: true,
+        encrypting: vec![String::from("conversation-1")],
+        ciphertext: Some(String::from(CIPHERTEXT)),
+        out_of_step: std::sync::atomic::AtomicBool::new(true),
+        pulling: vec![(&b"MLS-Group-Info-Pull"[..], None)],
+        ..ScriptedEncryption::default()
+    });
+    client
+        .sessions
+        .set_group_encryption(Arc::clone(&encryption) as Arc<dyn GroupEncryption>);
+    let msrp = encrypted_group_invitation(&client, &mut peer, "group-healed-first");
+    let ok = peer.next_response();
+    assert_eq!(status_code(&ok), 200);
+    peer.send(&ack(&ok, "group-healed-first"));
+    // either first, each sent as the session starts
+    let requests = next_requests(&mut peer, &["SUBSCRIBE", "INFO"]);
+    assert_eq!(
+        header_value(&requests[1], "Info-Package"),
+        "MLS-Group-Info-Pull"
+    );
+    peer.send(&answer(&requests[1], "469 Bad Info Package", None));
+    let mut connection = msrp.accept(&client.rt);
+    let healed = (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        !encryption.healed.lock().unwrap().is_empty()
+    });
+    assert!(healed);
+    assert_eq!(encryption.healed.lock().unwrap()[0].0, "conversation-1");
+    connection.quiet(&rt);
+
+    // and as the client starts it again
+    assert!(client.sessions.end_session(GROUP));
+    let bye = peer.next_request("BYE");
+    connection.closed(&rt);
+    peer.send(&answer(&bye, "200 OK", None));
+    fall_out_of_step(&encryption);
+    let msrp = MsrpPeer::listen(&rt);
+    let _result = client.send(GROUP, RecipientType::Group, "again");
+    let restart = peer.next_request("INVITE");
+    peer.send(&answer_from(
+        &restart,
+        "200 OK",
+        &focus_contact(),
+        Some(&msrp.sdp("sendrecv")),
+    ));
+    let requests = next_requests(&mut peer, &["ACK", "SUBSCRIBE", "INFO"]);
+    assert_eq!(
+        header_value(&requests[2], "Info-Package"),
+        "MLS-Group-Info-Pull"
+    );
+    peer.send(&answer(&requests[2], "469 Bad Info Package", None));
+    let mut connection = msrp.accept(&rt);
+    let send = connection.next_message(&rt);
+    assert_eq!(String::from_utf8_lossy(&send.body), CIPHERTEXT);
+    connection.respond(&rt, &send, "200 OK");
+    let healed = (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        encryption.healed.lock().unwrap().len() == 2
+    });
+    assert!(healed);
+    connection.quiet(&rt);
+    peer.silence();
+}
+
+#[test]
 fn the_senders_of_messages_not_decrypted_are_told_so_once_the_group_is_healed() {
     let (client, mut peer) = start(true);
     let rt = Arc::clone(&client.rt);
@@ -5784,7 +5857,6 @@ fn the_senders_of_messages_not_decrypted_are_told_so_once_the_group_is_healed() 
         joining: true,
         encrypting: vec![String::from("conversation-1")],
         signature: Some(String::from(SIGNED)),
-        out_of_step: std::sync::atomic::AtomicBool::new(true),
         pulling: vec![(&b"MLS-Group-Info-Pull"[..], None)],
         failing_once_healed: true,
         failing_to_decrypt: std::sync::Mutex::new(vec![FailedToDecrypt {
@@ -5799,6 +5871,7 @@ fn the_senders_of_messages_not_decrypted_are_told_so_once_the_group_is_healed() 
         .set_group_encryption(Arc::clone(&encryption) as Arc<dyn GroupEncryption>);
     let (mut connection, focus_path, our_path) =
         joined_encrypted_group(&client, &mut peer, "group-healed-then-told");
+    fall_out_of_step(&encryption);
 
     connection.send_cpim(
         &rt,
@@ -5839,7 +5912,6 @@ fn group_metadata_keys_are_asked_for_or_sent_once_the_group_is_healed() {
         cpim: Some(MLS_GROUP_CPIM.to_vec()),
         joining: true,
         encrypting: vec![String::from("conversation-1")],
-        out_of_step: std::sync::atomic::AtomicBool::new(true),
         pulling: vec![(&b"MLS-Group-Info-Pull"[..], None)],
         metadata_due: std::sync::atomic::AtomicBool::new(true),
         metadata_once_healed: true,
@@ -5851,6 +5923,7 @@ fn group_metadata_keys_are_asked_for_or_sent_once_the_group_is_healed() {
         .set_group_encryption(Arc::clone(&encryption) as Arc<dyn GroupEncryption>);
     let (mut connection, focus_path, our_path) =
         joined_encrypted_group(&client, &mut peer, "group-healed-then-keys");
+    fall_out_of_step(&encryption);
     assert!(encryption.metadata_exchanged.lock().unwrap().is_empty());
 
     connection.send_cpim(
@@ -7911,7 +7984,6 @@ fn the_subject_opened_once_the_group_is_healed_is_told() {
         cpim: Some(MLS_GROUP_CPIM.to_vec()),
         joining: true,
         encrypting: vec![String::from("conversation-1")],
-        out_of_step: std::sync::atomic::AtomicBool::new(true),
         pulling: vec![(&b"MLS-Group-Info-Pull"[..], None)],
         metadata_once_healed: true,
         opening: std::sync::Mutex::new(vec![GroupMetadata::Subject {
@@ -7925,6 +7997,7 @@ fn the_subject_opened_once_the_group_is_healed_is_told() {
         .set_group_encryption(Arc::clone(&encryption) as Arc<dyn GroupEncryption>);
     let (mut connection, focus_path, our_path) =
         joined_encrypted_group(&client, &mut peer, "group-healed-then-subject");
+    fall_out_of_step(&encryption);
     assert!(next_group_event(&client).starts_with("invited "));
     assert_eq!(next_group_event(&client), format!("joined {}", GROUP));
 
@@ -8080,15 +8153,23 @@ fn the_subject_is_not_changed_unless_the_encryption_makes_the_change() {
 /// carry
 const HEALING_CPIM: &[u8] = b"From: <sip:+15551234@example.com>\r\n\r\nContent-Type: message/mls-rcs-client\r\n\r\n\x09\x0bhealing";
 
-/// The client with the group `conversation-1` encrypted and out of step with
-/// its focus: healed by asking for the enhanced GroupInfo, then for the
-/// GroupInfo, and sending HEALING_CPIM
+/// Has the groups of `encryption` fall out of step with their focus, to be
+/// self-healed as the next message comes; set once a session started, as a
+/// group out of step is self-healed as its session starts too
+fn fall_out_of_step(encryption: &ScriptedEncryption) {
+    encryption
+        .out_of_step
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The client with the group `conversation-1` encrypted, which
+/// fall_out_of_step() puts out of step with its focus: healed by asking for
+/// the enhanced GroupInfo, then for the GroupInfo, and sending HEALING_CPIM
 fn healing_in(client: &Client) -> Arc<ScriptedEncryption> {
     let encryption = Arc::new(ScriptedEncryption {
         cpim: Some(MLS_GROUP_CPIM.to_vec()),
         joining: true,
         encrypting: vec![String::from("conversation-1")],
-        out_of_step: std::sync::atomic::AtomicBool::new(true),
         pulling: vec![
             (
                 &b"MLS-Enhanced-Group-Info-Pull"[..],
@@ -8112,6 +8193,7 @@ fn a_group_out_of_step_is_healed_with_info_requests_in_its_session() {
     let encryption = healing_in(&client);
     let (mut connection, msrp_path, our_path) =
         joined_encrypted_group(&client, &mut peer, "group-healing");
+    fall_out_of_step(&encryption);
 
     // a message the encryption cannot decrypt
     connection.send_content(
@@ -8180,6 +8262,7 @@ fn what_the_focus_sends_of_a_group_out_of_step_has_it_healed() {
         let encryption = healing_in(&client);
         let (mut connection, msrp_path, our_path) =
             joined_encrypted_group(&client, &mut peer, call_id);
+        fall_out_of_step(&encryption);
         connection.send_content(&rt, &msrp_path, &our_path, "message/cpim", &cpim);
         assert!(connection.next_response(&rt).first_line.contains(" 200"));
 
@@ -8204,9 +8287,6 @@ fn a_group_in_step_is_not_healed() {
     let (client, mut peer) = start(true);
     let rt = Arc::clone(&client.rt);
     let encryption = healing_in(&client);
-    encryption
-        .out_of_step
-        .store(false, std::sync::atomic::Ordering::SeqCst);
     let (mut connection, msrp_path, our_path) =
         joined_encrypted_group(&client, &mut peer, "group-in-step");
     connection.send_content(
@@ -8227,7 +8307,6 @@ fn the_info_requests_of_a_self_healing_carry_the_mls_opaque_token() {
     let rt = Arc::clone(&client.rt);
     let encryption = Arc::new(ScriptedEncryption {
         cpim: Some(MLS_GROUP_CPIM.to_vec()),
-        out_of_step: std::sync::atomic::AtomicBool::new(true),
         pulling: vec![(
             &b"MLS-Enhanced-Group-Info-Pull"[..],
             Some(b"epoch 1".to_vec()),
@@ -8242,6 +8321,7 @@ fn the_info_requests_of_a_self_healing_carry_the_mls_opaque_token() {
         &mut peer,
         &format!("MLS-Opaque-Token: {}\r\n", TOKEN),
     );
+    fall_out_of_step(&encryption);
     let sdp = String::from_utf8_lossy(&parts_of(&invite)[0].1).into_owned();
     let our_path = sdp_attribute(&sdp, "path").expect("an a=path in the offer");
 
@@ -9355,7 +9435,6 @@ fn self_healing_moving_the_group_to_unencrypted_or_back_is_told_to_the_app() {
             joining: true,
             encrypting: vec![String::from("conversation-1")],
             unencrypted,
-            out_of_step: std::sync::atomic::AtomicBool::new(true),
             healing_flips: flips,
             ..ScriptedEncryption::default()
         });
@@ -9364,6 +9443,7 @@ fn self_healing_moving_the_group_to_unencrypted_or_back_is_told_to_the_app() {
             .set_group_encryption(Arc::clone(&encryption) as Arc<dyn GroupEncryption>);
         let (mut connection, msrp_path, our_path) =
             joined_encrypted_group(&client, &mut peer, "group-healing-told");
+        fall_out_of_step(&encryption);
 
         // a message not decrypted sets self-healing off, which moves the
         // group to unencrypted, or back to encrypted (RCC.16 sections 10.1,

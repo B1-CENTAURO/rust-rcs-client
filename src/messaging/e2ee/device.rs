@@ -216,17 +216,31 @@ impl E2eeDevice {
     /// Lets go of what the device had pending for the Conversation Focus
     /// before it restarted, as discard_unaccepted() does: the sessions that
     /// were to carry its acceptance went with the device
+    ///
+    /// Kept are the first Commit of a new group or chat whose INVITE was not
+    /// answered, which the Focus may have taken, until the Focus invites the
+    /// device into it (RCC.16 section 8.2.1); and that of a new Era of a
+    /// group or chat the device made, whose INVITE was not answered either.
+    /// The group was there before the Era, so the Focus inviting the device
+    /// into it again does not tell whether it took the Era. The group is
+    /// self-healed instead (section 10.1), which applies the Commit if the
+    /// Focus gives it back among those it took, and rejoins the group as the
+    /// Focus has it otherwise.
+    ///
+    /// The Era moving a group back to encrypted is not kept: the group stays
+    /// unencrypted until moved back again, on schedule (section 11.1.1).
     fn settle_restarts(&self) {
         let mut groups = self.upgrades().all_restarting();
         groups.extend(self.control_messages().groups());
         groups.sort();
         groups.dedup();
-        // but the first Commit of a new group or chat whose INVITE was not
-        // answered, which the Focus may have taken: kept until the Focus
-        // invites the device into it (RCC.16 section 8.2.1)
         let unanswered = self.unanswered().all();
         groups.retain(|conversation_id| !unanswered.contains(conversation_id));
         for conversation_id in groups {
+            if !self.upgrades().restarting(&conversation_id) && self.era_pending(&conversation_id) {
+                self.heals().want(&conversation_id);
+                continue;
+            }
             if let Err(e) = self.discard_unaccepted(&conversation_id) {
                 platform_log(
                     LOG_TAG,
@@ -266,6 +280,16 @@ impl E2eeDevice {
 
     pub fn store(&self) -> &MlsStore {
         &self.store
+    }
+
+    /// Whether the Commit of the device pending in the group
+    /// `conversation_id` is the first of its Era, the group made by it
+    fn era_pending(&self, conversation_id: &str) -> bool {
+        self.store
+            .peek_conversation(conversation_id.as_bytes(), |conversation, _| {
+                conversation.epoch() == 0 && conversation.has_pending_commit()
+            })
+            .unwrap_or(false)
     }
 
     pub(super) fn video_calls(&self) -> &VideoCalls {

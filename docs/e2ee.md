@@ -4,8 +4,7 @@ This guide is for apps that use the client's C API and want their chats encrypte
 - building with E2EE;
 - what the app has to provide;
 - the order of the calls;
-- what the client does on its own;
-- what is not covered yet.
+- what the client does on its own.
 
 The declarations are in [`src/librust_rcs_client.h`](../src/librust_rcs_client.h), under "end-to-end encryption".
 
@@ -148,11 +147,12 @@ The client advertises E2EE in its capabilities only once enrolled. If enrolling 
   - the whole file is downloaded, whatever `start` is;
   - its key is used once, so download it once.
 - **Keeping groups in step:**
-  - self-healing when the device misses something (section 10.1);
+  - self-healing when the device misses something (section 10.1), as soon as the group's session starts if it is known to be out of step by then;
   - recovering the keys of the encrypted subject and icon, and the continuity token (section 10.5): asking the other members for those the device misses, along with the External Commit when it self-heals, and sending them those they miss;
   - key updates (section 9.5.2);
   - replacing members whose keys are old or whose certificates expired (section 9.5.4);
   - new Eras when healing fails (section 8.3);
+  - settling a new Era the device made whose INVITE got no answer before the client stopped (section 8.3.1). Its first Commit is kept, and the group self-heals as its session starts: the Commit is applied if the Conversation Focus took the Era, and the group is rejoined as the Focus has it otherwise. Messages sent meanwhile wait for that, as for any Commit the Focus is yet to accept;
   - telling senders of messages that could not be decrypted, and taking the messages they re-send (sections 10.2 to 10.4);
   - moving a group to unencrypted when it cannot stay encrypted, and back once it can (section 11).
 
@@ -203,7 +203,3 @@ Nothing is written unless it returns 0.
 
 - **No per-message flag:** the message callback gives the message as it was sent, decrypted. Whether a group is encrypted is told through the group events above. For a 1-to-1 chat there is no indication yet.
 - **No reasons in the open:** negative delivery notifications with RCC.16 failure reasons reach the app as IMDN documents, the reason inside them. A client's `<expired-credential>` uses the value 14 in its signature, which RCC.16 does not define yet.
-
-## Not covered yet
-
-- **A new Era of a group or chat whose INVITE wasn't answered before the client stopped** is dropped as other changes are, and the group heals once another member's message shows it out of step. Unlike a new group or chat, it can't wait for the Focus: the group was there before the new Era, so the Focus inviting the client in again doesn't show whether it took the new Era.
