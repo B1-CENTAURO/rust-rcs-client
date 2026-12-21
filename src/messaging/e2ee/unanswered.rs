@@ -22,6 +22,11 @@
 //! Its first Commit is kept pending, and applied once the Focus invites the
 //! device into the group, or the contact of the chat invites it into a new
 //! session: either shows the Focus made it.
+//!
+//! The first Commit of a new Era whose INVITE was not answered is kept too,
+//! but not noted here: the group was there before the Era, so an invitation
+//! into it shows nothing. The group is self-healed instead, as the device
+//! restarts (E2eeDevice::new()).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};

@@ -4346,6 +4346,11 @@ impl CPMSessionService {
                                                                             sessions.push((known_identities, sip_session));
                                                                         }
                                                                         group_chats.started(&joined, &rt_);
+                                                                        // the group self-healed if it is out of
+                                                                        // step, as a new Era of it the device made
+                                                                        // before it restarted is (RCC.16 section
+                                                                        // 10.1), what waits for it sent once healed
+                                                                        heal_if_needed(&joined);
                                                                         drop(outgoing_invitation_);
 
                                                                         if let Some(started) = started {
@@ -4961,6 +4966,9 @@ impl SipDialogEventCallbacks for CPMSessionDialogEventReceiver {
         // those it misses asked for (RCC.16 sections 10.5.2, 10.5.3), once
         // the session starts
         self.session_end.metadata_keys_if_due();
+        // and the group self-healed if it is out of step, as a new Era of it
+        // the device made before it restarted is (section 10.1)
+        self.session_end.heal_if_needed();
 
         let session_end = self.session_end.clone();
         let session = self.sip_session.get_inner();
